@@ -5,6 +5,7 @@
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::convert::TryFrom;
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -15,9 +16,11 @@ use nydus_rafs::metadata::{RafsSuper, RafsVersion};
 use nydus_storage::device::{BlobFeatures, BlobInfo};
 use nydus_utils::crypt;
 
+use crate::core::context::Artifact;
+
 use super::{
-    ArtifactStorage, BlobContext, BlobManager, Bootstrap, BootstrapContext, BuildContext,
-    BuildOutput, ChunkSource, ConversionType, Overlay, Tree,
+    ArtifactStorage, ArtifactWriter, BlobContext, BlobManager, Bootstrap, BootstrapContext,
+    BuildContext, BuildOutput, ChunkSource, ConversionType, Overlay, Tree,
 };
 
 /// Struct to generate the merged RAFS bootstrap for an image from per layer RAFS bootstraps.
@@ -329,7 +332,9 @@ impl Merger {
             Ok(())
         })?;
 
-        let mut bootstrap_ctx = BootstrapContext::new(Some(target.clone()), false)?;
+        // Dumping seeks once per inode, and a file writer flushes its buffer at every seek, so the
+        // bootstrap is laid out in memory and written to the target once.
+        let mut bootstrap_ctx = BootstrapContext::new(None, false)?;
         let mut bootstrap = Bootstrap::new(tree)?;
         bootstrap.build(ctx, &mut bootstrap_ctx)?;
         let blob_table = used_blob_mgr.to_blob_table(ctx)?;
@@ -337,6 +342,20 @@ impl Merger {
         bootstrap
             .dump(ctx, &mut bootstrap_storage, &mut bootstrap_ctx, &blob_table)
             .context(format!("dump bootstrap to {:?}", target.display()))?;
+        let mut writer = ArtifactWriter::new(target.clone())?;
+        writer
+            .write_all(&bootstrap_ctx.writer.as_bytes()?)
+            .context(format!("write bootstrap to {:?}", target.display()))?;
+        let name = match &bootstrap_storage {
+            Some(ArtifactStorage::SingleFile(path))
+                if matches!(target, ArtifactStorage::FileDir(_)) =>
+            {
+                path.file_stem()
+                    .map(|stem| stem.to_string_lossy().into_owned())
+            }
+            _ => Some(String::default()),
+        };
+        writer.finalize(name)?;
         BuildOutput::new(&used_blob_mgr, None, &bootstrap_storage, &None)
     }
 }
