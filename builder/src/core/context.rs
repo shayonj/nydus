@@ -201,6 +201,45 @@ impl Write for ArtifactMemoryWriter {
     }
 }
 
+/// BootstrapFileWriter provides a writer to allow writing bootstrap
+/// data in memory, then to a file once on finalize, because seeking a
+/// BufWriter flushes it.
+struct BootstrapFileWriter {
+    data: ArtifactMemoryWriter,
+    file: ArtifactWriter,
+}
+
+impl RafsIoWrite for BootstrapFileWriter {
+    fn as_any(&self) -> &dyn Any {
+        &self.file
+    }
+
+    fn finalize(&mut self, name: Option<String>) -> Result<()> {
+        self.file.write_all(self.data.0.get_ref())?;
+        self.file.finalize(name)
+    }
+
+    fn as_bytes(&mut self) -> std::io::Result<Cow<'_, [u8]>> {
+        self.data.as_bytes()
+    }
+}
+
+impl Seek for BootstrapFileWriter {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.data.seek(pos)
+    }
+}
+
+impl Write for BootstrapFileWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.data.write(bytes)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.data.flush()
+    }
+}
+
 struct ArtifactFileWriter(pub ArtifactWriter);
 
 impl ArtifactFileWriter {
@@ -1238,7 +1277,10 @@ impl BootstrapContext {
     /// Create a new instance of [BootstrapContext].
     pub fn new(storage: Option<ArtifactStorage>, layered: bool) -> Result<Self> {
         let writer = if let Some(storage) = storage {
-            Box::new(ArtifactFileWriter(ArtifactWriter::new(storage)?)) as Box<dyn RafsIoWrite>
+            Box::new(BootstrapFileWriter {
+                data: ArtifactMemoryWriter::default(),
+                file: ArtifactWriter::new(storage)?,
+            }) as Box<dyn RafsIoWrite>
         } else {
             Box::<ArtifactMemoryWriter>::default() as Box<dyn RafsIoWrite>
         };
@@ -1757,5 +1799,24 @@ mod tests {
         assert!(writer.flush().is_ok());
         assert!(writer.finalize(None).is_ok());
         assert_eq!(writer.pos().unwrap(), 11);
+    }
+
+    #[test]
+    fn test_bootstrap_context_writes_file_on_finalize() {
+        let file = TempFile::new().unwrap();
+        let path = file.as_path().to_path_buf();
+        let storage = ArtifactStorage::SingleFile(path.clone());
+        let mut ctx = BootstrapContext::new(Some(storage), false).unwrap();
+        ctx.writer.seek_offset(4096).unwrap();
+        ctx.writer.write_all(b"inode").unwrap();
+        ctx.writer.seek_offset(0).unwrap();
+        ctx.writer.write_all(b"super").unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().len(), 0);
+
+        ctx.writer.finalize(Some(String::default())).unwrap();
+        let data = fs::read(&path).unwrap();
+        assert_eq!(data.len(), 4096 + 5);
+        assert_eq!(&data[..5], b"super");
+        assert_eq!(&data[4096..], b"inode");
     }
 }
