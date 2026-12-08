@@ -17,12 +17,12 @@ use crate::RafsIoReader;
 use crate::{RafsError, RafsResult};
 
 impl RafsSuper {
-    pub(crate) fn try_load_v6(&mut self, r: &mut RafsIoReader) -> Result<bool> {
-        let end = r.seek_to_end(0)?;
-        r.seek_to_offset(0)?;
+    fn load_v6_meta<R: std::io::Read + std::io::Seek + ?Sized>(&mut self, r: &mut R) -> Result<bool> {
+        let end = r.seek(std::io::SeekFrom::End(0))?;
+        r.seek(std::io::SeekFrom::Start(0))?;
 
         let mut sb = RafsV6SuperBlock::new();
-        if sb.load(r).is_err() {
+        if sb.load_from(r).is_err() {
             return Ok(false);
         }
         if !sb.is_rafs_v6() {
@@ -37,7 +37,7 @@ impl RafsSuper {
         self.meta.blob_device_table_offset = sb.device_table_offset();
 
         let mut ext_sb = RafsV6SuperBlockExt::new();
-        ext_sb.load(r)?;
+        ext_sb.load_from(r)?;
         ext_sb.validate(end, &self.meta)?;
         self.meta.chunk_size = ext_sb.chunk_size();
         self.meta.blob_table_offset = ext_sb.blob_table_offset();
@@ -57,11 +57,34 @@ impl RafsSuper {
             self.meta.prefetch_table_offset,
             self.meta.prefetch_table_entries
         );
+        Ok(true)
+    }
 
+    pub(crate) fn try_load_v6(&mut self, r: &mut RafsIoReader) -> Result<bool> {
+        if !self.load_v6_meta(&mut **r)? {
+            return Ok(false);
+        }
         match self.mode {
             RafsMode::Direct => {
                 let mut sb_v6 = DirectSuperBlockV6::new(&self.meta);
                 sb_v6.load(r)?;
+                self.superblock = Arc::new(sb_v6);
+                Ok(true)
+            }
+            RafsMode::Cached => Err(enosys!("Rafs v6 does not support cached mode")),
+        }
+    }
+
+    pub(crate) fn try_load_v6_from_bytes(&mut self, bytes: &[u8]) -> Result<bool> {
+        let mut cursor = std::io::Cursor::new(bytes);
+        if !self.load_v6_meta(&mut cursor)? {
+            return Ok(false);
+        }
+        match self.mode {
+            RafsMode::Direct => {
+                let file_map = nydus_utils::filemap::FileMapState::from_bytes(bytes)?;
+                let sb_v6 = DirectSuperBlockV6::new(&self.meta);
+                sb_v6.load_from_map(file_map, &mut cursor)?;
                 self.superblock = Arc::new(sb_v6);
                 Ok(true)
             }

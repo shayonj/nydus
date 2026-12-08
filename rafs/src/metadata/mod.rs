@@ -824,6 +824,29 @@ impl RafsSuper {
         Ok((rs, reader))
     }
 
+    /// Load a RAFS v6 super block directly from an in-memory bootstrap byte slice.
+    pub fn load_from_bytes(
+        bytes: &[u8],
+        config: Arc<ConfigV2>,
+        is_chunk_dict: bool,
+    ) -> Result<Self> {
+        let validate_digest = config
+            .rafs
+            .as_ref()
+            .map(|rafs| rafs.validate)
+            .unwrap_or_default();
+        let mut rs = RafsSuper {
+            mode: RafsMode::Direct,
+            validate_digest,
+            ..Default::default()
+        };
+        rs.meta.is_chunk_dict = is_chunk_dict;
+        if !rs.try_load_v6_from_bytes(bytes)? {
+            return Err(Error::other("invalid RAFS v6 superblock"));
+        }
+        Ok(rs)
+    }
+
     /// Load RAFS metadata and optionally cache inodes.
     pub(crate) fn load(&mut self, r: &mut RafsIoReader) -> Result<()> {
         // Try to load the filesystem as Rafs v5

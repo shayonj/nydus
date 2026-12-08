@@ -38,7 +38,7 @@ use nydus_utils::{digest::RafsDigest, div_round_up, round_up};
 
 use crate::metadata::layout::v5::RafsV5ChunkInfo;
 use crate::metadata::layout::v6::{
-    rafsv6_load_blob_extra_info, recover_namespace, RafsV6BlobTable, RafsV6Dirent,
+    rafsv6_load_blob_extra_info_from, recover_namespace, RafsV6BlobTable, RafsV6Dirent,
     RafsV6InodeChunkAddr, RafsV6InodeCompact, RafsV6InodeExtended, RafsV6OndiskInode,
     RafsV6XattrEntry, RafsV6XattrIbodyHeader, EROFS_BLOCK_BITS_9, EROFS_BLOCK_SIZE_4096,
     EROFS_BLOCK_SIZE_512, EROFS_INODE_CHUNK_BASED, EROFS_INODE_FLAT_INLINE, EROFS_INODE_FLAT_PLAIN,
@@ -184,7 +184,24 @@ impl DirectSuperBlockV6 {
         let file = clone_file(r.as_raw_fd())?;
         let md = file.metadata()?;
         let len = md.len();
-        let md_range = MetaRange::new(EROFS_BLOCK_SIZE_4096, len - EROFS_BLOCK_SIZE_4096, true)?;
+        let map_len = usize::try_from(len).map_err(|_| einval!("invalid mmap size"))?;
+        // Prefetch the bootstrap file
+        readahead(file.as_raw_fd(), 0, len);
+        // Safe because nydus only reads the bootstrap, which must not change while it's mounted.
+        let file_map = unsafe { FileMapState::new(file, 0, map_len, false) }?;
+        self.load_from_map(file_map, &mut **r)
+    }
+
+    pub(crate) fn load_from_map<R: std::io::Read + std::io::Seek + ?Sized>(
+        &self,
+        file_map: FileMapState,
+        r: &mut R,
+    ) -> Result<()> {
+        let len = file_map.size() as u64;
+        let md_len = len
+            .checked_sub(EROFS_BLOCK_SIZE_4096)
+            .ok_or_else(|| einval!("bootstrap is smaller than one block"))?;
+        let md_range = MetaRange::new(EROFS_BLOCK_SIZE_4096, md_len, true)?;
 
         // Validate blob table layout as blob_table_start and blob_table_offset is read from bootstrap.
         let old_state = self.state.load();
@@ -195,18 +212,13 @@ impl DirectSuperBlockV6 {
             return Err(ebadf!("invalid blob table"));
         }
 
-        // Prefetch the bootstrap file
-        readahead(file.as_raw_fd(), 0, len);
-
         // Load extended blob table if the bootstrap including extended blob table.
         let mut blob_table = RafsV6BlobTable::new();
         let meta = &old_state.meta;
         r.seek(SeekFrom::Start(meta.blob_table_offset))?;
-        blob_table.load(r, meta.blob_table_size, meta.chunk_size, meta.flags)?;
-        let blob_extra_infos = rafsv6_load_blob_extra_info(meta, r)?;
+        blob_table.load_from(r, meta.blob_table_size, meta.chunk_size, meta.flags)?;
+        let blob_extra_infos = rafsv6_load_blob_extra_info_from(meta, r)?;
 
-        // Safe because nydus only reads the bootstrap, which must not change while it's mounted.
-        let file_map = unsafe { FileMapState::new(file, 0, len as usize, false) }?;
         let state = DirectMappingState {
             meta: old_state.meta.clone(),
             blob_table,
@@ -224,11 +236,11 @@ impl DirectSuperBlockV6 {
     // For RafsV6, inode doesn't store detailed chunk info, only a simple RafsV6InodeChunkAddr
     // so we need to use the chunk table at the end of the bootstrap to restore the chunk info of an inode
     fn load_chunk_map(&self) -> Result<HashMap<RafsV6InodeChunkAddr, usize>> {
-        let mut chunk_map = HashMap::default();
         let state = self.state.load();
-        let size = state.meta.chunk_table_size as usize;
+        let size = usize::try_from(state.meta.chunk_table_size)
+            .map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;
         if size == 0 {
-            return Ok(chunk_map);
+            return Ok(HashMap::default());
         }
 
         let block_size = state.block_size();
@@ -237,12 +249,16 @@ impl DirectSuperBlockV6 {
             return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
         }
 
-        for idx in 0..(size / unit_size) {
-            let chunk = DirectChunkInfoV6::new(&state, self.clone(), idx)?;
+        let count = size / unit_size;
+        let offset = usize::try_from(state.meta.chunk_table_offset)
+            .map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;
+        let chunks = state.map.get_slice::<RafsV5ChunkInfo>(offset, count)?;
+        let mut chunk_map = HashMap::with_capacity(count);
+        for (idx, chunk) in chunks.iter().enumerate() {
             let mut v6_chunk = RafsV6InodeChunkAddr::new();
-            v6_chunk.set_blob_index(chunk.blob_index());
-            v6_chunk.set_blob_ci_index(chunk.id());
-            v6_chunk.set_block_addr((chunk.uncompressed_offset() / block_size) as u32);
+            v6_chunk.set_blob_index(chunk.blob_index);
+            v6_chunk.set_blob_ci_index(chunk.index);
+            v6_chunk.set_block_addr((chunk.uncompressed_offset / block_size) as u32);
             chunk_map.insert(v6_chunk, idx);
         }
 
@@ -1395,17 +1411,27 @@ pub(crate) struct DirectChunkInfoV6 {
 // This is *direct* metadata mode in-memory chunk info object.
 impl DirectChunkInfoV6 {
     fn new(state: &DirectMappingState, mapping: DirectSuperBlockV6, idx: usize) -> Result<Self> {
-        let unit_size = size_of::<RafsV5ChunkInfo>();
-        let offset = state.meta.chunk_table_offset as usize + idx * unit_size;
-        let chunk_tbl_end = state.meta.chunk_table_offset + state.meta.chunk_table_size;
-        if (offset as u64) < state.meta.chunk_table_offset
-            || (offset + unit_size) as u64 > chunk_tbl_end
-        {
+        let unit_size = size_of::<RafsV5ChunkInfo>() as u64;
+        let byte_offset = (idx as u64)
+            .checked_mul(unit_size)
+            .and_then(|delta| state.meta.chunk_table_offset.checked_add(delta));
+        let chunk_tbl_end = state
+            .meta
+            .chunk_table_offset
+            .checked_add(state.meta.chunk_table_size);
+        let Some((offset_u64, end_u64)) = byte_offset.zip(chunk_tbl_end) else {
+            return Err(einval!(format!(
+                "invalid chunk index {} chunk table {} {}",
+                idx, state.meta.chunk_table_offset, state.meta.chunk_table_size
+            )));
+        };
+        if offset_u64.checked_add(unit_size).is_none_or(|end| end > end_u64) {
             return Err(einval!(format!(
                 "invalid chunk offset {} chunk table {} {}",
-                offset, state.meta.chunk_table_offset, state.meta.chunk_table_size
+                offset_u64, state.meta.chunk_table_offset, state.meta.chunk_table_size
             )));
         }
+        let offset = usize::try_from(offset_u64).map_err(|_| einval!("chunk offset overflow"))?;
         let chunk = state.map.get_ref::<RafsV5ChunkInfo>(offset)?;
         Ok(Self {
             mapping,
@@ -1685,5 +1711,61 @@ mod tests {
         meta.flags |= RafsSuperFlags::TARTFS_MODE;
         let state = DirectMappingState::new(&meta);
         assert_eq!(state.block_size(), EROFS_BLOCK_SIZE_512);
+    }
+
+    #[test]
+    fn load_from_bytes_matches_file_and_reads_chunks_directly() {
+        let root_dir = std::env::var("CARGO_MANIFEST_DIR").expect("$CARGO_MANIFEST_DIR");
+        let path = std::path::PathBuf::from(root_dir)
+            .join("../tests/texture/bootstrap/rafs-v6-2.2.boot");
+        let bytes = std::fs::read(&path).unwrap();
+        let config = Arc::new(nydus_api::ConfigV2::default());
+        let (from_file, _) =
+            crate::metadata::RafsSuper::load_from_file(&path, config.clone(), false).unwrap();
+        let from_bytes =
+            crate::metadata::RafsSuper::load_from_bytes(&bytes, config, false).unwrap();
+        assert_eq!(from_file.meta.root_nid, from_bytes.meta.root_nid);
+        assert_eq!(from_file.meta.inodes_count, from_bytes.meta.inodes_count);
+        let root_file = from_file
+            .get_inode(from_file.superblock.root_ino(), false)
+            .unwrap();
+        let root_bytes = from_bytes
+            .get_inode(from_bytes.superblock.root_ino(), false)
+            .unwrap();
+        let mut names_file = Vec::new();
+        let mut names_bytes = Vec::new();
+        let mut file_nids = Vec::new();
+        root_file
+            .walk_children_inodes(0, &mut |inode, name, nid, _| {
+                if let Some(inode) = inode {
+                    names_file.push(name);
+                    if inode.is_reg() && inode.get_chunk_count() > 0 {
+                        file_nids.push(nid);
+                    }
+                }
+                Ok(RafsInodeWalkAction::Continue)
+            })
+            .unwrap();
+        root_bytes
+            .walk_children_inodes(0, &mut |inode, name, _, _| {
+                if inode.is_some() {
+                    names_bytes.push(name);
+                }
+                Ok(RafsInodeWalkAction::Continue)
+            })
+            .unwrap();
+        assert_eq!(names_file, names_bytes);
+        for nid in file_nids {
+            let a = from_file.get_inode(nid, false).unwrap();
+            let b = from_bytes.get_inode(nid, false).unwrap();
+            let a = a.as_any().downcast_ref::<OndiskInodeWrapper>().unwrap();
+            let b = b.as_any().downcast_ref::<OndiskInodeWrapper>().unwrap();
+            for idx in 0..a.get_chunk_count() {
+                assert_eq!(
+                    a.get_chunk_info(idx).unwrap().chunk_id(),
+                    b.get_chunk_info(idx).unwrap().chunk_id()
+                );
+            }
+        }
     }
 }

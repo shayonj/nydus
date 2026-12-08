@@ -24,47 +24,77 @@ unsafe impl FromMapped for u32 {}
 unsafe impl FromMapped for u64 {}
 unsafe impl<T: FromMapped, const N: usize> FromMapped for [T; N] {}
 
-/// Struct to manage memory range mapped from file objects.
-///
-/// It maps a region from a file into current process by using libc::mmap().
-pub struct FileMapState {
-    base: *const u8,
-    size: usize,
-    fd: RawFd,
-    writable: bool,
+enum Backing {
+    Empty,
+    Mmap {
+        base: *const u8,
+        size: usize,
+        fd: RawFd,
+        writable: bool,
+    },
+    Owned {
+        buf: Box<[u64]>,
+        size: usize,
+    },
 }
 
-// Safe because `new` requires that nothing writes the mapped file under live references, and
-// mutable access is unsafe.
+/// Struct to manage memory range mapped from file objects or backed by owned bytes.
+pub struct FileMapState {
+    backing: Backing,
+}
+
+// Safe because `new` requires that nothing writes the mapped file under live references, `from_bytes`
+// owns an immutable buffer, and mutable access is unsafe.
 unsafe impl Send for FileMapState {}
 unsafe impl Sync for FileMapState {}
 
 impl Default for FileMapState {
     fn default() -> Self {
         FileMapState {
-            fd: -1,
-            writable: false,
-            base: std::ptr::null(),
-            size: 0,
+            backing: Backing::Empty,
         }
     }
 }
 
 impl Drop for FileMapState {
     fn drop(&mut self) {
-        if !self.base.is_null() {
-            unsafe { libc::munmap(self.base as *mut u8 as *mut libc::c_void, self.size) };
-            self.base = std::ptr::null();
-            self.size = 0;
+        if let Backing::Mmap { base, size, fd, .. } = self.backing {
+            if !base.is_null() {
+                unsafe { libc::munmap(base as *mut u8 as *mut libc::c_void, size) };
+            }
+            if fd >= 0 {
+                let _ = nix::unistd::close(fd);
+            }
         }
-        if self.fd >= 0 {
-            let _ = nix::unistd::close(self.fd);
-            self.fd = -1;
-        }
+        self.backing = Backing::Empty;
     }
 }
 
 impl FileMapState {
+    /// Create a read-only mapping backed by an owned, 8-byte-aligned in-memory copy of `bytes`.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        let max_len = (isize::MAX as usize) & !(size_of::<u64>() - 1);
+        if bytes.is_empty() || bytes.len() > max_len {
+            return Err(einval!("invalid mapping size"));
+        }
+        let words = bytes.len().div_ceil(size_of::<u64>());
+        let mut buf = vec![0u64; words].into_boxed_slice();
+        // Safe because `buf` holds at least `bytes.len()` bytes and does not overlap `bytes`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                bytes.as_ptr(),
+                buf.as_mut_ptr().cast::<u8>(),
+                bytes.len(),
+            );
+        }
+        Ok(Self {
+            backing: Backing::Owned {
+                buf,
+                size: bytes.len(),
+            },
+        })
+    }
+
     /// Memory map a region of the file object into current process.
     ///
     /// It takes ownership of the file object and will close it when the returned object is dropped.
@@ -107,23 +137,40 @@ impl FileMapState {
             ));
         }
         Ok(Self {
-            fd: file.into_raw_fd(),
-            writable,
-            base,
-            size,
+            backing: Backing::Mmap {
+                fd: file.into_raw_fd(),
+                writable,
+                base,
+                size,
+            },
         })
+    }
+
+    fn base(&self) -> *const u8 {
+        match &self.backing {
+            Backing::Empty => std::ptr::null(),
+            Backing::Mmap { base, .. } => *base,
+            Backing::Owned { buf, .. } => buf.as_ptr().cast::<u8>(),
+        }
+    }
+
+    fn is_writable(&self) -> bool {
+        matches!(self.backing, Backing::Mmap { writable: true, .. })
     }
 
     /// Get size of mapped region.
     pub fn size(&self) -> usize {
-        self.size
+        match &self.backing {
+            Backing::Empty => 0,
+            Backing::Mmap { size, .. } | Backing::Owned { size, .. } => *size,
+        }
     }
 
     /// Cast a subregion of the mapped area to an object reference.
     pub fn get_ref<T: FromMapped>(&self, offset: usize) -> Result<&T> {
         let start = self.typed_range::<T>(offset, 1)?;
-        // Safe because any bytes are a valid `T`, and `new` requires them not to change while
-        // borrowed.
+        // Safe because any bytes are a valid `T`, `new` requires them not to change while
+        // borrowed, and `from_bytes` owns an immutable buffer.
         Ok(unsafe { &*start })
     }
 
@@ -132,7 +179,7 @@ impl FileMapState {
     /// # Safety
     /// Nothing else, in this process or another, may access the borrowed range while borrowed.
     pub unsafe fn get_mut<T: FromMapped>(&mut self, offset: usize) -> Result<&mut T> {
-        if !self.writable {
+        if !self.is_writable() {
             return Err(einval!("mapping is read-only"));
         }
         let start = self.typed_range::<T>(offset, 1)?;
@@ -155,7 +202,7 @@ impl FileMapState {
         offset: usize,
         count: usize,
     ) -> Result<&mut [T]> {
-        if !self.writable {
+        if !self.is_writable() {
             return Err(einval!("mapping is read-only"));
         }
         let start = self.typed_range::<T>(offset, count)?;
@@ -167,7 +214,7 @@ impl FileMapState {
             .checked_mul(size_of::<T>())
             .ok_or_else(|| einval!("mapped type size overflow"))?;
         if size == 0 {
-            if offset > self.size {
+            if offset > self.size() {
                 return Err(einval!("invalid range"));
             }
             return Ok(NonNull::<T>::dangling().as_ptr());
@@ -181,15 +228,16 @@ impl FileMapState {
 
     /// Check whether the range [offset, offset + size) is valid and return the start address.
     pub fn validate_range(&self, offset: usize, size: usize) -> Result<*const u8> {
-        if self.base.is_null()
+        let base = self.base();
+        if base.is_null()
             || offset
                 .checked_add(size)
-                .filter(|end| *end <= self.size)
+                .filter(|end| *end <= self.size())
                 .is_none()
         {
             return Err(einval!("invalid range"));
         }
-        Ok(self.base.wrapping_add(offset))
+        Ok(base.wrapping_add(offset))
     }
 
     /// Add `offset` to the base pointer.
@@ -197,15 +245,18 @@ impl FileMapState {
     /// # Safety
     /// The caller should ensure that `offset` is within range.
     pub unsafe fn offset(&self, offset: usize) -> *const u8 {
-        self.base.wrapping_add(offset)
+        self.base().wrapping_add(offset)
     }
 
     /// Sync mapped file data into disk.
     pub fn sync_data(&self) -> Result<()> {
-        if self.fd < 0 {
+        let Backing::Mmap { fd, .. } = self.backing else {
+            return Err(einval!("mapping has no file"));
+        };
+        if fd < 0 {
             return Err(einval!("mapping has no file"));
         }
-        let file = unsafe { File::from_raw_fd(self.fd) };
+        let file = unsafe { File::from_raw_fd(fd) };
         let result = file.sync_data();
         std::mem::forget(file);
         result
@@ -449,5 +500,27 @@ mod tests {
         assert!(
             unsafe { FileMapState::new(temp.as_file().try_clone().unwrap(), 0, 0, false) }.is_err()
         );
+    }
+
+    #[test]
+    fn from_bytes_reads_aligned_values_and_rejects_writes() {
+        let mut raw = vec![0u8; 16];
+        raw[0..4].copy_from_slice(&42u32.to_le_bytes());
+        raw[8..16].copy_from_slice(&0x0102_0304_0506_0708u64.to_le_bytes());
+        let mut map = FileMapState::from_bytes(&raw).unwrap();
+        assert_eq!(map.size(), 16);
+        assert_eq!(u32::from_le(*map.get_ref::<u32>(0).unwrap()), 42);
+        assert_eq!(
+            u64::from_le(*map.get_ref::<u64>(8).unwrap()),
+            0x0102_0304_0506_0708
+        );
+        assert!(map.get_ref::<u32>(1).is_err());
+        assert!(map.get_ref::<u64>(12).is_err());
+        assert!(unsafe { map.get_mut::<u32>(0) }.is_err());
+        assert!(map.sync_data().is_err());
+        let moved = Arc::new(map);
+        let view = MappedSlice::<u32>::new(moved, 0, 2).unwrap();
+        assert_eq!(u32::from_le(view[0]), 42);
+        assert!(FileMapState::from_bytes(&[]).is_err());
     }
 }
