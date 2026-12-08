@@ -1235,6 +1235,14 @@ pub struct BootstrapContext {
 }
 
 impl BootstrapContext {
+    /// The bootstrap written so far, which is all of it once [Bootstrap::dump] returns. A context
+    /// made without storage lays the bootstrap out in memory, so this reads no file.
+    ///
+    /// [Bootstrap::dump]: crate::Bootstrap::dump
+    pub fn bytes(&mut self) -> std::io::Result<Vec<u8>> {
+        Ok(self.writer.as_bytes()?.into_owned())
+    }
+
     /// Create a new instance of [BootstrapContext].
     pub fn new(storage: Option<ArtifactStorage>, layered: bool) -> Result<Self> {
         let writer = if let Some(storage) = storage {
